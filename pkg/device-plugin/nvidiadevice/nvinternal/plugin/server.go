@@ -41,6 +41,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,7 @@ import (
 	"github.com/imdario/mergo"
 	"golang.org/x/net/context"
 	"google.golang.org/grpc"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/klog/v2"
 	kubeletdevicepluginv1beta1 "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
@@ -71,6 +73,8 @@ const (
 	ConfigFilePath                            = "/config/config.json"
 	hostVGPULockPath                          = "/run/lock/vgpu"
 	containerVGPULockPath                     = "/tmp/vgpulock"
+	cudaExecModeEnv                           = "LIBVGPU_CUDA_EXEC_MODE"
+	cudaExecEcoreBlocking                     = "ecore-blocking"
 )
 
 var (
@@ -597,6 +601,11 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 						}
 					}
 					if !found {
+						if !slices.ContainsFunc(currentCtr.Env, func(env corev1.EnvVar) bool {
+							return env.Name == cudaExecModeEnv
+						}) {
+							response.Envs[cudaExecModeEnv] = cudaExecEcoreBlocking
+						}
 						response.Mounts = append(response.Mounts, &kubeletdevicepluginv1beta1.Mount{ContainerPath: "/etc/ld.so.preload",
 							HostPath: hostHookPath + "/vgpu/ld.so.preload",
 							ReadOnly: true},
