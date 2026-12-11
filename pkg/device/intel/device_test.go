@@ -177,7 +177,7 @@ func TestFitMultipleCards(t *testing.T) {
 }
 
 func TestPatchAnnotationsRecordsReserve(t *testing.T) {
-	dev := InitIntelDevice(IntelConfig{})
+	dev := InitIntelDevice(IntelConfig{MemoryReserve: 256})
 	pd := util.PodDevices{IntelGPUDevice: util.PodSingleDevice{
 		{},
 		{{UUID: cardA, Type: IntelGPUDevice, Usedmem: 4096 + 256, ShareMode: util.ShareModeMemSlicing}},
@@ -191,6 +191,39 @@ func TestPatchAnnotationsRecordsReserve(t *testing.T) {
 	want := ";" + cardA + ",Intel,4352,0,1:;"
 	if annos[InRequestAnnos] != want || annos[AllocatedAnnos] != want {
 		t.Errorf("to allocate %q, want %q", annos[InRequestAnnos], want)
+	}
+}
+
+func TestReserveDefaultsToZero(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  int32
+		want int32
+	}{
+		{"unset", 0, 0},
+		{"negative falls back", -1, 0},
+		{"configured", 128, 128},
+	} {
+		if got := InitIntelDevice(IntelConfig{MemoryReserve: tc.cfg}).memoryReserve(&corev1.Pod{}); got != tc.want {
+			t.Errorf("%s: reserve %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	// With no reserve the booking is the quota alone.
+	dev := InitIntelDevice(IntelConfig{})
+	request := util.ContainerDeviceRequest{Nums: 1, Type: IntelGPUDevice, Memreq: 4096}
+	fit, devs, _ := dev.Fit([]*util.DeviceUsage{usage(cardA, util.ShareModeMemSlicing, 0, 0)}, request,
+		map[string]string{GPUUseUUID: cardA}, &corev1.Pod{}, nil, nil)
+	if !fit || devs[IntelGPUDevice][0].Usedmem != 4096 {
+		t.Errorf("fit %v, devices %v", fit, devs)
+	}
+
+	annos := map[string]string{}
+	dev.PatchAnnotations(&corev1.Pod{}, &annos, util.PodDevices{IntelGPUDevice: util.PodSingleDevice{
+		{{UUID: cardA, Type: IntelGPUDevice, Usedmem: 4096, ShareMode: util.ShareModeMemSlicing}},
+	}})
+	if annos[MemoryReserveAnnotation] != "0" {
+		t.Errorf("reserve annotation %q, want 0", annos[MemoryReserveAnnotation])
 	}
 }
 
