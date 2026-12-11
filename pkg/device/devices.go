@@ -266,7 +266,7 @@ kunlun:
 intel:
   resourceCountName: "intel.com/vgpu"
   resourceMemoryName: "intel.com/vgpumem"
-  memoryReserve: 256
+  memoryReserve: 0
 vnpus:
   - chipName: "910B"
     commonWord: "Ascend910A"

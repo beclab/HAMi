@@ -50,18 +50,23 @@ const (
 	// top of its quota for what libvxpu cannot count (driver and runtime
 	// allocations). Set on a pod it overrides the configured default; the
 	// scheduler writes the value it used so the device plugin can subtract
-	// it from the booked memory to get the quota.
+	// it from the booked memory to get the quota. The default is 0: the
+	// Intel device plugin turns on libvxpu's driver accounting
+	// (VXPU_ACCOUNT_DRIVER_MEMORY) for memory slices, so that memory is
+	// already inside the quota and a reserve would charge it twice.
 	MemoryReserveAnnotation = "gpu.bytetrade.io/vxpu-memory-reserve"
 
 	defaultResourceCountName  = "intel.com/vgpu"
 	defaultResourceMemoryName = "intel.com/vgpumem"
-	defaultMemoryReserve      = 256
+	defaultMemoryReserve      = 0
 )
 
 type IntelConfig struct {
 	ResourceCountName  string `yaml:"resourceCountName"`
 	ResourceMemoryName string `yaml:"resourceMemoryName"`
-	// MemoryReserve is the default MemoryReserveAnnotation, in MiB.
+	// MemoryReserve is the default MemoryReserveAnnotation, in MiB. 0, the
+	// default, books no reserve; set one only for nodes whose containers run
+	// without driver accounting.
 	MemoryReserve int32 `yaml:"memoryReserve"`
 }
 
@@ -76,7 +81,8 @@ func InitIntelDevice(config IntelConfig) *IntelGPUDevices {
 	if config.ResourceMemoryName == "" {
 		config.ResourceMemoryName = defaultResourceMemoryName
 	}
-	if config.MemoryReserve <= 0 {
+	// 0 is a valid reserve, so only a negative value falls back.
+	if config.MemoryReserve < 0 {
 		config.MemoryReserve = defaultMemoryReserve
 	}
 	klog.InfoS("initializing intel device", "resourceName", config.ResourceCountName,
