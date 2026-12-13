@@ -29,10 +29,16 @@ import (
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
+	kubeletdevicepluginv1beta1 "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 
 	"github.com/Project-HAMi/HAMi/pkg/device-plugin/nvidiadevice/nvinternal/info"
 	"github.com/Project-HAMi/HAMi/pkg/device/nvidia"
 	"github.com/Project-HAMi/HAMi/pkg/util"
+)
+
+const (
+	vulkanLayerEnableEnv    = "HAMI_VULKAN_ENABLE"
+	vulkanLayerManifestPath = "/etc/vulkan/implicit_layer.d/hami.json"
 )
 
 // GetLibPath returns the path to the vGPU library.
@@ -42,6 +48,37 @@ func GetLibPath() string {
 		libPath = hostHookPath + "/vgpu/libvgpu.so"
 	}
 	return libPath
+}
+
+// vulkanLayerMounts returns the mounts that let the Vulkan loader find the
+// HAMi layer, or nil when the hook directory does not ship it or no device is
+// memory-sliced. The layer only enforces a memory limit; time-sliced devices
+// have none, and there it would just make every Vulkan process join the
+// time-slice scheduler. The manifest's library_path is
+// <hookPath>/vgpu/libvgpu_vk.so, so the library is mounted at the same path
+// inside the container, next to libvgpu.so it links against.
+func vulkanLayerMounts(hookPath string, devices util.ContainerDevices) []*kubeletdevicepluginv1beta1.Mount {
+	memSliced := false
+	for _, d := range devices {
+		if d.ShareMode == util.ShareModeMemSlicing {
+			memSliced = true
+			break
+		}
+	}
+	if !memSliced {
+		return nil
+	}
+	lib := hookPath + "/vgpu/libvgpu_vk.so"
+	manifest := hookPath + "/vgpu/hami.json"
+	for _, p := range []string{lib, manifest} {
+		if _, err := os.Stat(p); err != nil {
+			return nil
+		}
+	}
+	return []*kubeletdevicepluginv1beta1.Mount{
+		{ContainerPath: lib, HostPath: lib, ReadOnly: true},
+		{ContainerPath: vulkanLayerManifestPath, HostPath: manifest, ReadOnly: true},
+	}
 }
 
 func GetNextDeviceRequest(dtype string, p corev1.Pod) (corev1.Container, util.ContainerDevices, error) {

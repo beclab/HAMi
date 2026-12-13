@@ -610,6 +610,10 @@ func (plugin *NvidiaDevicePlugin) Allocate(ctx context.Context, reqs *kubeletdev
 							HostPath: hostHookPath + "/vgpu/ld.so.preload",
 							ReadOnly: true},
 						)
+						if mounts := vulkanLayerMounts(hostHookPath, devreq); mounts != nil {
+							response.Mounts = append(response.Mounts, mounts...)
+							response.Envs[vulkanLayerEnableEnv] = "1"
+						}
 					}
 					_, err = os.Stat(fmt.Sprintf("%s/vgpu/license", hostHookPath))
 					if err == nil {
