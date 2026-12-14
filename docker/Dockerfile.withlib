@@ -1,7 +1,8 @@
 ARG GOLANG_IMAGE=golang:1.24.4-bullseye
 # VGPU_BUILDER is the HAMi-core release image (beclab/vgpu_builder:<tag>) that
-# carries the tested /vgpu/libvgpu.so for each platform. There is no default:
-# the library tag has to be chosen for every build.
+# carries the tested /vgpu/libvgpu.so, the Vulkan layer /vgpu/libvgpu_vk.so and
+# its manifest /vgpu/hami.json for each platform. There is no default: the
+# library tag has to be chosen for every build.
 ARG VGPU_BUILDER
 
 FROM ${VGPU_BUILDER} AS vgpu
@@ -29,6 +30,8 @@ COPY --from=gobuild /go/bin/nvidia-mig-parted /k8s-vgpu/bin/
 COPY ./docker/entrypoint.sh /k8s-vgpu/bin/entrypoint.sh
 COPY ./lib /k8s-vgpu/lib
 COPY --from=vgpu /vgpu/libvgpu.so /k8s-vgpu/lib/nvidia/libvgpu.so
+COPY --from=vgpu /vgpu/libvgpu_vk.so /k8s-vgpu/lib/nvidia/libvgpu_vk.so
+COPY --from=vgpu /vgpu/hami.json /k8s-vgpu/lib/nvidia/hami.json
 COPY ./docker/vgpu-init.sh /k8s-vgpu/bin/vgpu-init.sh
 
 ENV PATH="/k8s-vgpu/bin:${PATH}"

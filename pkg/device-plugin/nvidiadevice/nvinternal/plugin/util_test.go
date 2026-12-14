@@ -17,6 +17,8 @@
 package plugin
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -236,4 +238,59 @@ func TestGetNextDeviceRequestContainerIndex(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVulkanLayerMounts(t *testing.T) {
+	writeFile := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newHook := func(t *testing.T) string {
+		t.Helper()
+		hook := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(hook, "vgpu"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return hook
+	}
+	memSliced := util.ContainerDevices{{ShareMode: util.ShareModeMemSlicing}}
+
+	t.Run("nothing shipped", func(t *testing.T) {
+		if got := vulkanLayerMounts(newHook(t), memSliced); got != nil {
+			t.Fatalf("want no mounts, got %v", got)
+		}
+	})
+
+	t.Run("library without manifest", func(t *testing.T) {
+		hook := newHook(t)
+		writeFile(t, filepath.Join(hook, "vgpu", "libvgpu_vk.so"))
+		if got := vulkanLayerMounts(hook, memSliced); got != nil {
+			t.Fatalf("want no mounts, got %v", got)
+		}
+	})
+
+	t.Run("library and manifest", func(t *testing.T) {
+		hook := newHook(t)
+		lib := filepath.Join(hook, "vgpu", "libvgpu_vk.so")
+		manifest := filepath.Join(hook, "vgpu", "hami.json")
+		writeFile(t, lib)
+		writeFile(t, manifest)
+		for _, mode := range []string{util.ShareModeTimeSlicing, util.ShareModeExclusive} {
+			if got := vulkanLayerMounts(hook, util.ContainerDevices{{ShareMode: mode}}); got != nil {
+				t.Errorf("share mode %s: want no mounts, got %v", mode, got)
+			}
+		}
+		got := vulkanLayerMounts(hook, memSliced)
+		if len(got) != 2 {
+			t.Fatalf("want 2 mounts, got %v", got)
+		}
+		if got[0].ContainerPath != lib || got[0].HostPath != lib || !got[0].ReadOnly {
+			t.Errorf("library mount = %+v", got[0])
+		}
+		if got[1].ContainerPath != vulkanLayerManifestPath || got[1].HostPath != manifest || !got[1].ReadOnly {
+			t.Errorf("manifest mount = %+v", got[1])
+		}
+	})
 }
