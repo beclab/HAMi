@@ -449,18 +449,13 @@ func (s *Scheduler) InspectAllNodesUsage() *map[string]*NodeUsage {
 	return &s.overviewstatus
 }
 
-// returns all nodes and its device memory usage, and we filter it with nodeSelector, taints, nodeAffinity
-// unschedulerable and nodeName.
-func (s *Scheduler) getNodesUsage(nodes *[]string, task *corev1.Pod) (*map[string]*NodeUsage, map[string]string, error) {
-	overallnodeMap := make(map[string]*NodeUsage)
-	cachenodeMap := make(map[string]*NodeUsage)
-	failedNodes := make(map[string]string)
-	allNodes, err := s.ListNodes()
-	if err != nil {
-		return &overallnodeMap, failedNodes, err
-	}
-
-	for _, node := range allNodes {
+// Copy devices while holding the registration lock. A plugin report can
+// otherwise add a node while Filter is iterating the inventory.
+func (m *nodeManager) snapshotNodeUsage(task *corev1.Pod) map[string]*NodeUsage {
+	m.mutex.RLock()
+	defer m.mutex.RUnlock()
+	overallnodeMap := make(map[string]*NodeUsage, len(m.nodes))
+	for _, node := range m.nodes {
 		nodeInfo := &NodeUsage{}
 		userGPUPolicy := util.GetGPUSchedulerPolicyByPod(config.GPUSchedulerPolicy, task)
 		nodeInfo.Node = node.Node
@@ -496,6 +491,17 @@ func (s *Scheduler) getNodesUsage(nodes *[]string, task *corev1.Pod) (*map[strin
 		}
 		overallnodeMap[node.ID] = nodeInfo
 	}
+	return overallnodeMap
+}
+
+func (s *Scheduler) getNodesUsage(nodes *[]string, task *corev1.Pod) (*map[string]*NodeUsage, map[string]string, error) {
+	return s.getNodesUsageFromSnapshot(nodes, s.snapshotNodeUsage(task))
+}
+
+// Account for existing allocations and restrict usage to the candidate nodes.
+func (s *Scheduler) getNodesUsageFromSnapshot(nodes *[]string, overallnodeMap map[string]*NodeUsage) (*map[string]*NodeUsage, map[string]string, error) {
+	cachenodeMap := make(map[string]*NodeUsage)
+	failedNodes := make(map[string]string)
 
 	podsInfo := s.ListPodsInfo()
 	for _, p := range podsInfo {
@@ -539,14 +545,13 @@ func (s *Scheduler) getNodesUsage(nodes *[]string, task *corev1.Pod) (*map[strin
 	}
 	s.overviewstatus = overallnodeMap
 	for _, nodeID := range *nodes {
-		node, err := s.GetNode(nodeID)
-		if err != nil {
-			// The identified node does not have a gpu device, so the log here has no practical meaning,increase log priority.
-			klog.V(5).InfoS("node unregistered", "node", nodeID, "error", err)
+		node, ok := overallnodeMap[nodeID]
+		if !ok {
+			klog.V(5).InfoS("node unregistered", "node", nodeID)
 			failedNodes[nodeID] = "node unregistered"
 			continue
 		}
-		cachenodeMap[node.ID] = overallnodeMap[node.ID]
+		cachenodeMap[nodeID] = node
 	}
 	s.cachedstatus = cachenodeMap
 	return &cachenodeMap, failedNodes, nil
@@ -707,19 +712,11 @@ func podSharesConsumer(labels map[string]string, namespace string, id appBinding
 // buildGPUUUIDToNodeMap returns a mapping from GPU UUID to the name of the node
 // the GPU is registered on. It is used to locate which node an app's bound GPUs
 // live on so a pod can be pinned to a single node.
-func (s *Scheduler) buildGPUUUIDToNodeMap() map[string]string {
+func buildGPUUUIDToNodeMap(nodes map[string]*NodeUsage) map[string]string {
 	res := make(map[string]string)
-	nodes, err := s.ListNodes()
-	if err != nil {
-		klog.ErrorS(err, "failed to list nodes for GPU UUID to node mapping")
-		return res
-	}
 	for nodeID, n := range nodes {
-		if n == nil {
-			continue
-		}
-		for _, d := range n.Devices {
-			uuid := normalizeGPUUUID(d.ID)
+		for _, d := range n.Devices.DeviceLists {
+			uuid := normalizeGPUUUID(d.Device.ID)
 			if uuid == "" {
 				continue
 			}
@@ -924,7 +921,27 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		selectedUUIDs = append(selectedUUIDs, uuid)
 	}
 
-	if policyMode == "" || policyMode == nvidia.AppPodGPUConsumePolicyAll {
+	consumeAll := policyMode == "" || policyMode == nvidia.AppPodGPUConsumePolicyAll
+	// Take the registration snapshot before fitting for every policy. A
+	// report arriving between a failed fit and event recording must not
+	// turn that transient failure into an immediate app suspension.
+	inventory := s.snapshotNodeUsage(args.Pod)
+	var uuidToNode map[string]string
+	recordNoFit := func(err error) {
+		// InsufficientGPU triggers immediate suspension in app-service. Only
+		// consult the informer on failure, never use stale devices for placement.
+		if uuidToNode == nil {
+			uuidToNode = buildGPUUUIDToNodeMap(inventory)
+		}
+		if node := s.pendingGPUNode(resourceReqs, matchedBindings, consumedByApp, uuidToNode, consumeAll); node != "" {
+			s.recordScheduleFilterResultEvent(args.Pod, EventReasonGPURegistrationPending, "",
+				fmt.Errorf("waiting for bound GPUs on node %s to re-register for app %s", node, appName))
+			return
+		}
+		s.recordScheduleFilterResultEvent(args.Pod, EventReasonInsufficientGPU, "", err)
+	}
+
+	if consumeAll {
 		// "all" policy: a single pod consumes all GPUs bound to this app that live on
 		// one node. Because a pod can only run on a single node, the app's bound GPUs
 		// may span several nodes. We therefore group the bound GPUs by node, skip nodes
@@ -932,7 +949,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		// already consumed), and pin this pod to one remaining free node so that it
 		// takes all of that node's bound GPUs.
 		if len(matchedBindings) > 0 {
-			uuidToNode := s.buildGPUUUIDToNodeMap()
+			uuidToNode = buildGPUUUIDToNodeMap(inventory)
 			nodeToBoundUUIDs := make(map[string][]string)
 			nodeOrder := make([]string, 0)
 			for _, b := range matchedBindings {
@@ -985,7 +1002,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 
 			if targetNode == "" {
 				err := fmt.Errorf("no free node with GPUs bound to app %s (all bound nodes are occupied by existing pods or unschedulable)", appName)
-				s.recordScheduleFilterResultEvent(args.Pod, EventReasonInsufficientGPU, "", err)
+				recordNoFit(err)
 				return &extenderv1.ExtenderFilterResult{
 					FailedNodes: map[string]string{},
 				}, nil
@@ -1034,7 +1051,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 		annos[key] = strings.Join(selectedUUIDs, ",")
 	}
 	s.delPod(args.Pod)
-	nodeUsage, failedNodes, err := s.getNodesUsage(args.NodeNames, args.Pod)
+	nodeUsage, failedNodes, err := s.getNodesUsageFromSnapshot(args.NodeNames, inventory)
 	if err != nil {
 		s.recordScheduleFilterResultEvent(args.Pod, EventReasonFilteringFailed, "", err)
 		return nil, err
@@ -1052,7 +1069,7 @@ func (s *Scheduler) Filter(args extenderv1.ExtenderArgs) (*extenderv1.ExtenderFi
 	if len((*nodeScores).NodeList) == 0 {
 		klog.V(4).InfoS("No available nodes meet the required scores",
 			"pod", args.Pod.Name)
-		s.recordScheduleFilterResultEvent(args.Pod, EventReasonInsufficientGPU, "", fmt.Errorf("no available GPU resources on all %d nodes", len(*args.NodeNames)))
+		recordNoFit(fmt.Errorf("no available GPU resources on all %d nodes", len(*args.NodeNames)))
 		return &extenderv1.ExtenderFilterResult{
 			FailedNodes: failedNodes,
 		}, nil

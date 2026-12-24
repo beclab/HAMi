@@ -33,6 +33,8 @@ import (
 const (
 	// EventReasonInsufficientGPU indicates that insufficient GPU resources are available.
 	EventReasonInsufficientGPU = "InsufficientGPU"
+	// EventReasonGPURegistrationPending means a bound GPU is waiting for a device-plugin heartbeat.
+	EventReasonGPURegistrationPending = "GPURegistrationPending"
 	// EventReasonFilteringFailed indicates that filtering failed.
 	EventReasonFilteringFailed = "FilteringFailed"
 	// EventReasonFilteringSucceed indicates that filtering succeed.
